@@ -1,0 +1,13 @@
+# OpenWrt build output
+/openwrt/
+/bin/
+/build_dir/
+/staging_dir/
+/tmp/
+/firmware/
+.config
+.config.old
+feeds.conf
+feeds.conf.default
+*.log
+*.itb
