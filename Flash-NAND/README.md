@@ -4,7 +4,7 @@
 
 ## 已运行兼容 OpenWrt
 
-从同一 Actions artifact 下载 `squashfs-sysupgrade.itb` 和 `SHA256SUMS`，先执行：
+从同一 GitHub Release（或 Actions artifact）下载 `squashfs-sysupgrade.itb` 和 `SHA256SUMS`，先执行：
 
 ```sh
 sha256sum -c SHA256SUMS

@@ -1,0 +1,62 @@
+name: Sync upstream releases
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: Dispatch a firmware build even when no upstream pin changed
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: rax3000m-upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Resolve latest stable upstream releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/sync_upstream.py
+
+      - name: Commit upstream pin updates
+        id: commit
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- .github/upstream.env; then
+            echo "changed=false" >> "${GITHUB_OUTPUT}"
+            echo "Upstream pins are already current."
+            exit 0
+          fi
+          git config user.name 'Nanawwa'
+          git config user.email '57826838+Nanawwa@users.noreply.github.com'
+          git add .github/upstream.env
+          git diff --cached -- .github/upstream.env
+          git commit -m 'chore: sync upstream OpenWrt and Argon releases'
+          git push origin HEAD:main
+          echo "changed=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Dispatch firmware build and release
+        if: steps.commit.outputs.changed == 'true' || inputs.force_build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh workflow run build.yml --ref main

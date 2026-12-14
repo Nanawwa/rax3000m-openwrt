@@ -4,12 +4,18 @@ on:
   push:
     branches:
       - 'main'
-  workflow_dispatch:
   schedule:
-    - cron: '23 4 * * 1'
+    - cron: '37 18 1 * *'
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish a GitHub Release after a successful build
+        required: false
+        default: true
+        type: boolean
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: rax3000m-nand-${{ github.ref }}
@@ -19,23 +25,34 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
+    outputs:
+      release_tag: ${{ steps.release_meta.outputs.release_tag }}
+      openwrt_tag: ${{ steps.release_meta.outputs.openwrt_tag }}
+      openwrt_commit: ${{ steps.release_meta.outputs.openwrt_commit }}
+      argon_tag: ${{ steps.release_meta.outputs.argon_tag }}
+      argon_commit: ${{ steps.release_meta.outputs.argon_commit }}
     env:
       DEBIAN_FRONTEND: noninteractive
-      OPENWRT_COMMIT: 64900e756efa667774214f9c6b17c113222e01f7
 
     steps:
       - name: Check out firmware configuration
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Resolve scheduled OpenWrt source
-        id: upstream
-        if: github.event_name == 'schedule'
+      - name: Resolve pinned upstream sources
+        id: release_meta
         run: |
           set -euo pipefail
-          commit="$(git ls-remote https://github.com/openwrt/openwrt.git refs/heads/main | cut -f1)"
-          test "${#commit}" -eq 40
-          echo "commit=${commit}" >> "$GITHUB_OUTPUT"
-          echo "Scheduled build uses OpenWrt ${commit}"
+          set -a
+          . .github/upstream.env
+          set +a
+          test "${#OPENWRT_COMMIT}" -eq 40
+          test "${#ARGON_COMMIT}" -eq 40
+          echo "openwrt_tag=${OPENWRT_TAG}" >> "${GITHUB_OUTPUT}"
+          echo "openwrt_commit=${OPENWRT_COMMIT}" >> "${GITHUB_OUTPUT}"
+          echo "argon_tag=${ARGON_TAG}" >> "${GITHUB_OUTPUT}"
+          echo "argon_commit=${ARGON_COMMIT}" >> "${GITHUB_OUTPUT}"
+          echo "release_tag=${OPENWRT_TAG}-r${GITHUB_RUN_NUMBER}" >> "${GITHUB_OUTPUT}"
+          echo "Building OpenWrt ${OPENWRT_TAG} (${OPENWRT_COMMIT}) with Argon ${ARGON_TAG} (${ARGON_COMMIT})"
 
       - name: Free runner disk space
         run: |
@@ -58,18 +75,28 @@ jobs:
       - name: Fetch pinned OpenWrt source
         run: |
           set -euo pipefail
+          set -a
+          . .github/upstream.env
+          set +a
           git init openwrt
           git -C openwrt remote add origin https://github.com/openwrt/openwrt.git
-          source_commit="${{ steps.upstream.outputs.commit || env.OPENWRT_COMMIT }}"
-          git -C openwrt fetch --depth=1 origin "${source_commit}"
+          git -C openwrt fetch --depth=1 origin "${OPENWRT_COMMIT}"
           git -C openwrt checkout --detach FETCH_HEAD
-          test "$(git -C openwrt rev-parse HEAD)" = "${source_commit}"
+          test "$(git -C openwrt rev-parse HEAD)" = "${OPENWRT_COMMIT}"
           git -C openwrt log -1 --format='%H %s'
 
       - name: Add pinned Argon theme
         run: |
           set -euo pipefail
-          git clone --depth=1 --branch v3.2.1 https://github.com/jerrykuku/luci-theme-argon.git openwrt/package/luci-theme-argon
+          set -a
+          . .github/upstream.env
+          set +a
+          git init openwrt/package/luci-theme-argon
+          git -C openwrt/package/luci-theme-argon remote add origin https://github.com/jerrykuku/luci-theme-argon.git
+          git -C openwrt/package/luci-theme-argon fetch --depth=1 origin "${ARGON_COMMIT}"
+          git -C openwrt/package/luci-theme-argon checkout --detach FETCH_HEAD
+          test "$(git -C openwrt/package/luci-theme-argon rev-parse HEAD)" = "${ARGON_COMMIT}"
+          git -C openwrt/package/luci-theme-argon log -1 --format='%H %s'
 
       - name: Configure RAX3000M NAND image
         working-directory: openwrt
@@ -147,6 +174,7 @@ jobs:
         run: |
           set -euo pipefail
           out=openwrt/bin/targets/mediatek/filogic
+          rm -rf firmware
           mkdir -p firmware
           cp "${out}"/*cmcc_rax3000m-squashfs-sysupgrade.itb firmware/
           cp "${out}"/*cmcc_rax3000m-initramfs-recovery.itb firmware/
@@ -157,23 +185,96 @@ jobs:
           cp "${out}"/*cmcc_rax3000m.manifest firmware/
           cp "${out}"/config.buildinfo "${out}"/feeds.buildinfo firmware/
           cp "${GITHUB_WORKSPACE}/docs/INSTALL-AND-TUNING.md" firmware/
-          (cd firmware && sha256sum * > SHA256SUMS)
+          (
+            cd firmware
+            find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' | LC_ALL=C sort | xargs sha256sum > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
 
       - name: Upload firmware artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: RAX3000M-NAND-${{ github.run_number }}
           path: firmware/*
           if-no-files-found: error
           retention-days: 30
 
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: github.ref == 'refs/heads/main' && (github.event_name != 'workflow_dispatch' || inputs.publish_release)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+
+    steps:
+      - name: Download verified firmware artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: RAX3000M-NAND-${{ github.run_number }}
+          path: release
+
+      - name: Verify downloaded checksums
+        working-directory: release
+        run: sha256sum -c SHA256SUMS
+
+      - name: Prepare release notes
+        env:
+          OPENWRT_TAG: ${{ needs.build.outputs.openwrt_tag }}
+          OPENWRT_COMMIT: ${{ needs.build.outputs.openwrt_commit }}
+          ARGON_TAG: ${{ needs.build.outputs.argon_tag }}
+          ARGON_COMMIT: ${{ needs.build.outputs.argon_commit }}
+          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          cat > release-notes.md <<EOF
+          # CMCC RAX3000M NAND OpenWrt ${OPENWRT_TAG} · build ${GITHUB_RUN_NUMBER}
+
+          - OpenWrt 源码：\`${OPENWRT_TAG}\`（\`${OPENWRT_COMMIT}\`）
+          - Argon 主题：\`${ARGON_TAG}\`（\`${ARGON_COMMIT}\`）
+          - 发布标签：\`${RELEASE_TAG}\`
+          - 构建记录：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+
+          ## 下载与校验
+
+          下载本次发布需要使用的文件，并在同一目录执行 \`sha256sum -c SHA256SUMS\`。
+
+          - \`openwrt-mediatek-filogic-cmcc_rax3000m-squashfs-sysupgrade.itb\`：已运行兼容 OpenWrt 时的常规升级镜像。
+          - \`openwrt-mediatek-filogic-cmcc_rax3000m-initramfs-recovery.itb\`：恢复环境使用的临时启动镜像。
+          - DDR3/DDR4 NAND preloader 与 FIP：仅按设备专用恢复流程核验硬件后使用。
+          - \`*.manifest\`、\`config.buildinfo\`、\`feeds.buildinfo\`：构建清单与来源信息。
+
+          ## 重要说明
+
+          - 仅适用于 **CMCC RAX3000M NAND 版**，不要用于 eMMC 设备。
+          - 不要互换 DDR3/DDR4 启动组件，不要将 preloader 或 FIP 当作普通升级镜像。
+          - 首次安装、恢复和刷写前请阅读仓库中的 [NAND 刷机说明](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/main/Flash-NAND/README.md) 与 [安装与调优指南](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/main/docs/INSTALL-AND-TUNING.md)。
+          - 这是连接级双 WAN 负载均衡，不会聚合单条 TCP 连接；AdGuardHome 与 OpenClash 为可选安装项，不在基础镜像中。
+          EOF
+
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
+          OPENWRT_TAG: ${{ needs.build.outputs.openwrt_tag }}
         run: |
           set -euo pipefail
-          tag="rax3000m-$(date -u +%Y%m%d)-${GITHUB_RUN_NUMBER}"
-          gh release create "$tag" firmware/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "RAX3000M NAND ${tag}" \
-            --generate-notes
+          title="CMCC RAX3000M NAND OpenWrt ${OPENWRT_TAG} · build ${GITHUB_RUN_NUMBER}"
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            tag_commit="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${RELEASE_TAG}" --jq .sha)"
+            if [ "${tag_commit}" != "${GITHUB_SHA}" ]; then
+              echo "Release tag ${RELEASE_TAG} points to ${tag_commit}, expected ${GITHUB_SHA}; refusing to overwrite" >&2
+              exit 1
+            fi
+            gh release upload "${RELEASE_TAG}" release/* --clobber
+            gh release edit "${RELEASE_TAG}" --title "${title}" --notes-file release-notes.md --latest
+          else
+            gh release create "${RELEASE_TAG}" release/* \
+              --target "${GITHUB_SHA}" \
+              --title "${title}" \
+              --notes-file release-notes.md \
+              --latest
+          fi
+          gh release view "${RELEASE_TAG}" --json url,isDraft,isPrerelease,assets --jq '{url,isDraft,isPrerelease,assets:[.assets[].name]}'

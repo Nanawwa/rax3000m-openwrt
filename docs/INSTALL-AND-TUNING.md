@@ -3,7 +3,7 @@
 ## 确认设备与构建文件
 
 1. 确认设备是 CMCC RAX3000M NAND 版。此项目不适用于 eMMC 版。
-2. 从同一次成功的 GitHub Actions 构建下载 artifact，并先校验 `SHA256SUMS`。
+2. 从同一次成功构建对应的 GitHub Release（或 30 天内的 Actions artifact）下载文件，并先校验 `SHA256SUMS`。
 3. 备份当前配置以及设备的校准数据、MAC 地址和恢复所需文件。
 4. 在进行首次安装前确认 NAND 布局、DDR 类型和可用的设备专用恢复方法。
 
