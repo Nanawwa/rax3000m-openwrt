@@ -5,9 +5,11 @@ on:
     branches:
       - 'main'
   workflow_dispatch:
+  schedule:
+    - cron: '23 4 * * 1'
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: rax3000m-nand-${{ github.ref }}
@@ -24,6 +26,16 @@ jobs:
     steps:
       - name: Check out firmware configuration
         uses: actions/checkout@v4
+
+      - name: Resolve scheduled OpenWrt source
+        id: upstream
+        if: github.event_name == 'schedule'
+        run: |
+          set -euo pipefail
+          commit="$(git ls-remote https://github.com/openwrt/openwrt.git refs/heads/main | cut -f1)"
+          test "${#commit}" -eq 40
+          echo "commit=${commit}" >> "$GITHUB_OUTPUT"
+          echo "Scheduled build uses OpenWrt ${commit}"
 
       - name: Free runner disk space
         run: |
@@ -48,9 +60,10 @@ jobs:
           set -euo pipefail
           git init openwrt
           git -C openwrt remote add origin https://github.com/openwrt/openwrt.git
-          git -C openwrt fetch --depth=1 origin "${OPENWRT_COMMIT}"
+          source_commit="${{ steps.upstream.outputs.commit || env.OPENWRT_COMMIT }}"
+          git -C openwrt fetch --depth=1 origin "${source_commit}"
           git -C openwrt checkout --detach FETCH_HEAD
-          test "$(git -C openwrt rev-parse HEAD)" = "${OPENWRT_COMMIT}"
+          test "$(git -C openwrt rev-parse HEAD)" = "${source_commit}"
           git -C openwrt log -1 --format='%H %s'
 
       - name: Add pinned Argon theme
@@ -153,3 +166,14 @@ jobs:
           path: firmware/*
           if-no-files-found: error
           retention-days: 30
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="rax3000m-$(date -u +%Y%m%d)-${GITHUB_RUN_NUMBER}"
+          gh release create "$tag" firmware/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "RAX3000M NAND ${tag}" \
+            --generate-notes
